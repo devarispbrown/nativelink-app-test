@@ -43,6 +43,20 @@ jobs:
             echo "::notice title=NativeLink cache not used::NATIVELINK_CLIENT_BUNDLE is not available to this run (fork pull request, or the secret is not set). Building without the shared cache; nothing is uploaded."
           fi
 
+      # Bazel's local disk cache, saved with actions/cache, next to the shared
+      # cache. Bazel checks the disk cache first, then the shared cache. Fork
+      # pull requests have no certificate but still restore the disk cache.
+      # Configured as the setup-bazel README recommends; its cache key does not
+      # cover Cargo.lock, which is where the shared cache adds the most
+      # (bench/REPORT.md, scenario S5; docs/DECISIONS.md, 2026-12-02).
+      # bazel-contrib/setup-bazel 0.19.2
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: ${{ github.workflow }}
+          cache-save: ${{ github.event_name != 'pull_request' }}
+
       # Client certificate for mutual TLS. nativelink-action has no TLS
       # client-certificate inputs (src/main.ts @ e51b024), so the flags go in
       # the runner user's ~/.bazelrc, which Bazel reads in addition to the
@@ -53,8 +67,12 @@ jobs:
           BUNDLE: ${{ secrets.NATIVELINK_CLIENT_BUNDLE }}
         run: |
           umask 077
-          dir="$HOME/.nativelink"
+          # Under the job's temp directory, and ~/.bazelrc is backed up first,
+          # so "Remove cache credentials" can leave a reused self-hosted runner
+          # as it found it.
+          dir="$RUNNER_TEMP/nativelink"
           mkdir -p "$dir"
+          if [ -f "$HOME/.bazelrc" ]; then cp "$HOME/.bazelrc" "$RUNNER_TEMP/nativelink-bazelrc.before"; else : > "$RUNNER_TEMP/nativelink-bazelrc.none"; fi
           printf '%s\n' "$BUNDLE" | awk -v dir="$dir" '
             /-----BEGIN CERTIFICATE-----/ { n++; out = (n == 1) ? dir "/ca.crt" : dir "/client.crt" }
             /-----BEGIN [A-Z ]*PRIVATE KEY-----/ { out = dir "/client.key" }
@@ -72,6 +90,23 @@ jobs:
             # local step needs them. Works with this workspace's tests
             # (docs/RECON.md Q8).
             echo "build --remote_download_minimal"
+            # A cached build is bound by cache lookups, one round trip each,
+            # and --jobs (default: CPU count) caps how many run at once. Local
+            # actions stay capped by --local_resources. Fully cached
+            # nativelink-demo-rust: 30.1 s at the default, 7.0 s at 64
+            # (bench/README.md, pilot runs 46955224878 and 46955822426).
+            echo "build --jobs=64"
+            # zstd on the wire. The server advertises it
+            # (deploy/config/cache.json5, remote_cache_compression). Cut bytes
+            # downloaded 5-12x in bench session p6; build time was unchanged.
+            echo "build --remote_cache_compression"
+            # If the cache is down, build locally instead of failing (exit 34),
+            # and don't fail on the build-event upload to it (exit 38).
+            # Tested 2026-12-03 on Bazel 9.3.3 with the cache unreachable:
+            # exit 0; with it up, the same hits as before (docs/DECISIONS.md).
+            echo "build --remote_local_fallback"
+            echo "build --incompatible_remote_local_fallback_for_remote_cache"
+            echo "build --bes_upload_mode=fully_async"
           } >> "$HOME/.bazelrc"
 
       # The existing nativelink-action, pinned by SHA, in self-hosted mode.
@@ -96,11 +131,11 @@ jobs:
 
       # Runs on every build. With the cache it posts the receipt comment. Without
       # it (the setup PR before the secret is added) it only measures a cold
-      # baseline for later receipts' CPU-time estimate.
+      # build's wall time as the cold baseline for later receipts.
       - name: Receipt
         id: receipt
         if: always()
-        uses: devarispbrown/nativelink-shared-cache/actions/receipt@c402d8b8ba8cf3447a6fd72105425068cf6e7042
+        uses: devarispbrown/nativelink-shared-cache/actions/receipt@1c7d903c0aa8f824a510f793a3acc55105997a84
         with:
           bep-file: ${{ runner.temp }}/bep.json
           baseline-file: ${{ runner.temp }}/nativelink-baseline.json
@@ -120,3 +155,17 @@ jobs:
           name: nativelink-baseline
           path: ${{ runner.temp }}/nativelink-baseline.json
           retention-days: 90
+
+      # Reused self-hosted runners keep $HOME between jobs. Stop the Bazel
+      # server (it holds the TLS context), delete the key and restore
+      # ~/.bazelrc so the next job on this machine gets no cache credentials.
+      - name: Remove cache credentials
+        if: always() && env.HAS_CACHE_CREDENTIAL == 'true'
+        run: |
+          bazel shutdown 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/nativelink"
+          if [ -f "$RUNNER_TEMP/nativelink-bazelrc.before" ]; then
+            cp "$RUNNER_TEMP/nativelink-bazelrc.before" "$HOME/.bazelrc"
+          elif [ -f "$RUNNER_TEMP/nativelink-bazelrc.none" ]; then
+            rm -f "$HOME/.bazelrc"
+          fi
